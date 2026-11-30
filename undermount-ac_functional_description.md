@@ -160,4 +160,30 @@ This design balances responsiveness with stability, preventing hunting while pro
 - **WiFi**: Fallback hotspot.
 - **API**: Home Assistant integration.
 
+### Troubleshooting Tips
+
+- **Fan Not Responding**: Check `update_fan_speed` script logic and ensure `climate_action` is set correctly. Verify `fan_change_cooldown_minutes` and `last_fan_change_time` for cooldown delays.
+- **Compressor Not Starting**: Ensure blower is on (minimum 20% speed) and `compressor_speed_high` is enabled.
+- **Floor Pump Overheating**: Check floor temp limits and ensure the pump turns off when temperature exceeds 32.2°C.
+
+### Example Customizations
+
+To adjust fan behavior:
+```yaml
+- lambda: |-
+    id(fan_lower_temp) = 1.11 - 0.4;  # Heating hysteresis
+    id(fan_raise_temp) = 1.11 + 0.4;
+    id(supplemental_diff) = 1.11;
+``` 
+Or modify cooldown:
+```yaml
+fan_change_cooldown_minutes: 5  # Reduce cooldown time
+```
+
+### Configuration and Updates
+
+- **Substitutions**: Easily tunable via YAML.
+- **OTA**: Secure updates.
+- **WiFi**: Fallback hotspot.
+- **API**: Home Assistant integration.
 This system provides robust, efficient climate control for van living, with extensive customization and safety features.
