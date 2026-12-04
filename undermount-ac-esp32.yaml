@@ -30,6 +30,9 @@
 ##  061326 - modbus no longer supports role:server so commented it out, added hvac_fan_purge_delay
 ##  110726 - Implemented auto selection of min or max temp based on mode, also added Verbose debug logging which switches between debug and info
 ##  110826 - Refactored modbus once again to keep relays sync'd to the states they should be in
+##  111626 - Added W5500 Ethernet (4MHz for 20cm leads) with Wi-Fi failover and network diagnostic sensors
+##  113026 - Added purge switch, to be used after running the heater when fuel is too low
+##  120326 - Modified W5500 Ethernet to be more robust, added preprocessor directive to disable Wifi to use as strict backup
 ##
 ##
 ##    HVAC Enable slow_pwm switch: on enables slow PWM behavior similar to described below, off disables slow PWM, burner is on constantly when heat is called
@@ -40,9 +43,9 @@
 ##         50% on time at Heat To setting
 ##         0% on time at Heat To setting + 1.5°F
 ##
-## originally written by https://github.com/mikegoubeaux for UndermountAC https://undermountac.com/pages/hass
+## originally written by https://github.com for UndermountAC https://undermountac.com
 ## modified for heat/cool with a commercially available hydronic radiant heat system for vans
-## Not for Rixen controls, Mike has an excellent standalone thermostat for them in his github https://github.com/mikegoubeaux
+## Not for Rixen controls, Mike has an excellent standalone thermostat for them in his github https://github.com
 ## NOTE: USE AT YOUR OWN RISK, this is preliminary and under active development
 ## 
 
@@ -51,6 +54,9 @@ substitutions:
   # If you want to change the friendly name of your controller, do so below
   name: "ac-control"
   friendly_name: "HVAC"
+  # "0" = Stage 1: Keep Wi-Fi & Ethernet both active (for OpenWrt DHCP reservation setup)
+  # "1" = Stage 2: Disable Wi-Fi on boot; enable strict 30s Ethernet failover
+  eth_strict_failover: "1"
   # OTA password for OTA updates
   ota_pw: !secret ac_control_ota_pw
   # Wifi ssid, passwords, etc
@@ -75,7 +81,6 @@ substitutions:
   # Water Heater Timeout value in minutes (when turned on, it will turn off after this timeout)
   water_heat_timeout: "30"
 
-
   #One Wire temp sensor address and GPIO
   one_wire_address:  "0x13011312B96FAA28"
   one_wire2_address: "0x2df941c335646128"
@@ -88,18 +93,25 @@ substitutions:
 esphome:
   name: "${name}"
   friendly_name: "${friendly_name}"
-  # Automatically add the mac address to the name
-  # so you can use a single firmware for all devices
   name_add_mac_suffix: false
-  
-  # ... your existing configuration lines (name, platform, etc.) ...
+  platformio_options:
+    build_flags:
+      - -DETH_STRICT_FAILOVER=${eth_strict_failover}
+
   on_boot:
-    # 1. Early stage actions: Forces your PWM safety level to 0% immediately on hardware power-up
+    # 1. Early stage actions: Forces PWM safety level to 0% immediately on hardware power-up
     - priority: 100.0
       then:
         - output.set_level:
             id: diesel_burner_slow_pwm
             level: 0%
+        - lambda: |-
+            #if ETH_STRICT_FAILOVER
+              ESP_LOGW("network_failover", "Stage 2 Active: Disabling backup Wi-Fi on boot...");
+              id(wifi_backup).disable();
+            #else
+              ESP_LOGI("network_failover", "Stage 1 Active: Keeping both Ethernet and Wi-Fi enabled.");
+            #endif
 
     # 2. Late stage actions: Runs AFTER all Modbus hubs and sensors are completely ready and stable
     - priority: -100.0
@@ -108,64 +120,103 @@ esphome:
             id: system_ready
             value: 'true'
         - component.update: selected_cabin_temp
-        
-        # # Safe to fire our Modbus address scanner script now!
-        # - script.execute: scan_modbus_addresses
 
-          #  # configuration and updates. Also needed for dashboard_import below
-#  project:
-#    name: wildes1.undermount-ac
-#    version: "0.1"
+    # 3. Late stage actions: Runs AFTER everything else
+    - priority: -200.0
+      then:
+        - delay: 5s
+        - lambda: |-
+            id(heater_prime_status).publish_state(id(prime_status_str));
 
+  on_shutdown:
+    then:
+      - lambda: |-
+          // Packs ETH(100000) + WIFI(10000) + HA(1000) + API_DOWN(0..999) into one RTC int
+          int eth = id(eth_w5500).is_connected() ? 1 : 0;
+          int wifi = id(wifi_backup).is_connected() ? 1 : 0;
+          int ha = id(ha_connected) ? 1 : 0;
+          int api_down = std::min(999, id(api_down_timer));
+          id(rtc_last_reboot_code) = (eth * 100000) + (wifi * 10000) + (ha * 1000) + api_down;
+          global_preferences->sync();
+            
 esp32:
   board: esp32-s3-devkitc-1
   framework:
-    # type: arduino #cannot change to     
-    type: esp-idf #as neopixelbus net ported yet
+    type: esp-idf
+    advanced:
+      flash_chip: gd
+    sdkconfig_options:
+      CONFIG_ESP_WIFI_IRAM_OPT: "n"
+      CONFIG_ESP_WIFI_RX_IRAM_OPT: "n"
+      CONFIG_LWIP_IRAM_OPTIMIZATION: "n"
 
 # To be able to get logs from the device via serial and api.
 logger:
   id: esphome_logger
   level: DEBUG # The highest level you want available at runtime
-  
-## This should point to the public location of this yaml file.
-#dashboard_import:
-#  package_import_url: github://wildes1/UndermountAC/undermount-ac-esp32.yaml@main
-#  import_full_config: true
 
 ##########################################################
-# API and Wifi setup 
-# Some installs need domain for consistent over the air updates, most are .lan, change or comment out if necessary
+# API, Ethernet, and Wifi setup 
 ##########################################################
+
+debug:
+  update_interval: 15s
 
 # Enable Home Assistant API
 api:
+  id: api_server
   encryption:
     key: ${encryption_key}
   reboot_timeout: 0s
+  on_client_connected:
+    then:
+      - lambda: |-
+          id(ha_connected) = true;
+          id(api_down_timer) = 0;
+          ESP_LOGI("network_failover", "Home Assistant API connection confirmed.");
+  on_client_disconnected:
+    then:
+      - lambda: |-
+          if (!id(api_server).is_connected()) {
+            id(ha_connected) = false;
+            ESP_LOGW("network_failover", "All API clients disconnected.");
+          }
 
 ota:
   - platform: esphome
     encryption:
 #    password: ${ota_pw}
 
+network:
+  priority:
+    - ethernet
+    - wifi
+
+ethernet:
+  id: eth_w5500
+  type: W5500
+  clk_pin: GPIO15
+  mosi_pin: GPIO16
+  miso_pin: GPIO17
+  cs_pin: GPIO4
+  interrupt_pin: GPIO5
+  # reset_pin: GPIO6  # Controlled via w5500_reset_pin switch for hardware recovery pulses
+  clock_speed: 8MHz
+
 wifi:
+  id: wifi_backup
+#  use_address: 192.168.111.240 # Uncomment only when pushing OTA while failed over to Wi-Fi
   ssid: ${wifi_ssid}
   password: ${wifi_password}
-
+  # enable_on_boot left true so Stage 1 keeps Wi-Fi active; Stage 2 disables it in on_boot priority 100
   domain: .lan
   reboot_timeout: 0s
   fast_connect: true
-  
-  # Enable fallback hotspot (captive portal) in case wifi connection fails
   ap:
     ssid: $fallback_hotspot_name
     password: ${ac_control_backup_wifi_pw}
-  
 
-## In combination with the `ap` this allows the user
-## to provision wifi credentials to the device.
-captive_portal:
+# captive_portal: # Commented out to avoid conflicts with dual network interfaces
 
 # Hosts the interactive control webpage
 web_server:
@@ -174,18 +225,148 @@ web_server:
     type: digest
     username: "hvac"
     password: ${ota_pw}
-  
-##########################################################
-# Most projects should not remove anything from above here
-# and should just modify the name, project name/version 
-# and git url for the dashboard_import
-##########################################################
 
 # Sets up the improv via serial client for Wi-Fi provisioning.
-# Handy if your device has a usb port for the user to add credentials when they first get it.
 improv_serial:
 
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: "ESP32 Reset Reason"
+      entity_category: diagnostic
+
+  - platform: ethernet_info
+    ip_address:
+      name: "Ethernet IP Address"
+      id: eth_ip_address
+      entity_category: diagnostic
+
+  - platform: template
+    name: "Last W5500 Hardware Reset"
+    id: last_w5500_hardware_reset_sensor
+    entity_category: diagnostic
+    device_class: timestamp
+    icon: "mdi:clock-alert-outline"
+    update_interval: 30s
+    lambda: |-
+      if (id(rtc_last_w5500_reset_epoch) <= 0) return {};
+      time_t ts = (time_t)id(rtc_last_w5500_reset_epoch);
+      struct tm *tm_info = gmtime(&ts);
+      char buf[32];
+      strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", tm_info);
+      return {std::string(buf)};
+
+  - platform: template
+    name: "Last Reboot Snapshot"
+    id: last_reboot_snapshot_sensor
+    entity_category: diagnostic
+    icon: "mdi:camera-timer"
+    update_interval: 30s
+    lambda: |-
+      int c = id(rtc_last_reboot_code);
+      if (c < 0) return {"none"};
+      int eth = (c / 100000) % 10;
+      int wifi = (c / 10000) % 10;
+      int ha = (c / 1000) % 10;
+      int api_down = c % 1000;
+      char buf[96];
+      snprintf(buf, sizeof(buf), "ETH=%d WIFI=%d HA=%d API_DOWN=%ds", eth, wifi, ha, api_down);
+      return {std::string(buf)};
+
+  - platform: template
+    name: "Active Network MAC Address"
+    id: active_network_mac
+    entity_category: diagnostic
+    icon: "mdi:network-outline"
+    update_interval: 30s
+    lambda: |-
+      uint8_t mac[6];
+      if (id(eth_w5500).is_connected()) {
+        esp_read_mac(mac, ESP_MAC_ETH);
+      } else {
+        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+      }
+      char buf[18];
+      snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+      return {std::string(buf)};
+
+  - platform: template
+    name: "Active Network Interface"
+    id: active_network_interface
+    entity_category: diagnostic
+    icon: "mdi:ethernet"
+    update_interval: 5s
+    lambda: |-
+      if (id(eth_w5500).is_connected()) {
+        return {"Ethernet (W5500)"};
+      } else if (id(wifi_backup).is_connected()) {
+        return {"Backup WiFi"};
+      }
+      return {"Disconnected"};
+
+  - platform: template
+    name: "Heater Prime Status"
+    id: heater_prime_status
+    icon: mdi:fire-alert
+    update_interval: 60s
+    lambda: |-
+      return {id(prime_status_str)};
+      
 globals:
+  - id: rtc_w5500_reset_count
+    type: int
+    restore_value: true
+    initial_value: "0"
+
+  - id: rtc_last_w5500_reset_epoch
+    type: int
+    restore_value: true
+    initial_value: "0"
+
+  - id: rtc_eth_link_drops
+    type: int
+    restore_value: true
+    initial_value: "0"
+
+  - id: rtc_api_disconnects
+    type: int
+    restore_value: true
+    initial_value: "0"
+
+  - id: rtc_wifi_failovers
+    type: int
+    restore_value: true
+    initial_value: "0"
+
+  - id: rtc_prev_eth_up
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+  - id: rtc_prev_ha_up
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+  - id: rtc_last_reboot_code
+    type: int
+    restore_value: true
+    initial_value: "-1"
+
+  - id: eth_down_timer
+    type: int
+    restore_value: false
+    initial_value: "0"
+
+  - id: ha_connected
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+  - id: api_down_timer
+    type: int
+    restore_value: false
+    initial_value: "0"
   # - id: scanner_current_address
   #   type: int
   #   restore_value: no
@@ -381,6 +562,37 @@ globals:
     type: int
     restore_value: no
     initial_value: "0"
+
+  - id: priming_active
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+  - id: prime_status_str
+    type: std::string
+    restore_value: no
+    initial_value: '"Idle"'
+
+  - id: prime_saved_hvac_mode
+    type: int
+    restore_value: no
+    initial_value: "0"
+
+  - id: prime_saved_slow_pwm
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+  - id: prime_baseline_temp_c
+    type: float
+    restore_value: no
+    initial_value: "25.0"
+
+  - id: prime_success_flag
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
     
 ##########################################################
 #Modbus stuff to read and write DFRobot FIT0827 (CSIO-404)
@@ -504,6 +716,7 @@ light:
 
 time:
   - platform: sntp
+    id: sntp_time
     on_time:
       # Increment every 1 minutes
       - seconds: 0
@@ -534,6 +747,7 @@ time:
                 id(diesel_burner_time_on_full) = 0;
                 ESP_LOGD("custom", "Exited time, diesel_burner_time_on_full %.1f, diesel_burner_slow_pwm_val %.1f", (float)id(diesel_burner_time_on_full), (float)id(diesel_burner_slow_pwm_val));
               }
+              
 output:
 # output to use ESPHome status_led with ESP32-S3 onboard addressable LED
   - platform: template
@@ -613,6 +827,59 @@ one_wire:
     pin: 13
 
 sensor:
+  - platform: template
+    name: "W5500 Hardware Resets"
+    id: w5500_hardware_resets_sensor
+    entity_category: diagnostic
+    icon: "mdi:restart-alert"
+    accuracy_decimals: 0
+    update_interval: 15s
+    lambda: "return (float)id(rtc_w5500_reset_count);"
+
+  - platform: template
+    name: "W5500 PHY Link Drops"
+    id: w5500_phy_link_drops_sensor
+    entity_category: diagnostic
+    icon: "mdi:ethernet-cable-off"
+    accuracy_decimals: 0
+    update_interval: 15s
+    lambda: "return (float)id(rtc_eth_link_drops);"
+
+  - platform: template
+    name: "HA API Disconnects"
+    id: ha_api_disconnects_sensor
+    entity_category: diagnostic
+    icon: "mdi:lan-disconnect"
+    accuracy_decimals: 0
+    update_interval: 15s
+    lambda: "return (float)id(rtc_api_disconnects);"
+
+  - platform: template
+    name: "WiFi Failover Activations"
+    id: wifi_failover_activations_sensor
+    entity_category: diagnostic
+    icon: "mdi:wifi-sync"
+    accuracy_decimals: 0
+    update_interval: 15s
+    lambda: "return (float)id(rtc_wifi_failovers);"
+
+  - platform: debug
+    free:
+      name: "ESP32 Free Heap"
+      entity_category: diagnostic
+    block:
+      name: "ESP32 Max Free Block"
+      entity_category: diagnostic
+    loop_time:
+      name: "ESP32 Loop Time"
+      entity_category: diagnostic
+
+  - platform: wifi_signal
+    name: "WiFi Signal Sensor"
+    id: wifi_signal_level
+    entity_category: diagnostic
+    update_interval: 60s
+    
   - platform: template
     id: climate_action_sensor
     name: "Climate Action State"
@@ -803,13 +1070,85 @@ sensor:
 #            return 0.0;
 #          }
 
+number:
+  - platform: template
+    name: "Prime Initial Purge Time"
+    id: prime_initial_purge_time
+    icon: mdi:timer-sand
+    unit_of_measurement: "s"
+    min_value: 0
+    max_value: 300
+    step: 5
+    initial_value: 150
+    optimistic: true
+    restore_value: true
+    mode: box
+
+  - platform: template
+    name: "Prime Burner On Time"
+    id: prime_burner_on_time
+    icon: mdi:fire
+    unit_of_measurement: "s"
+    min_value: 30
+    max_value: 150
+    step: 5
+    initial_value: 85
+    optimistic: true
+    restore_value: true
+    mode: box
+
+  - platform: template
+    name: "Prime Post-Cycle Purge Time"
+    id: prime_post_purge_time
+    icon: mdi:fan-clock
+    unit_of_measurement: "s"
+    min_value: 60
+    max_value: 300
+    step: 5
+    initial_value: 150
+    optimistic: true
+    restore_value: true
+    mode: box
+
+  - platform: template
+    name: "Prime Max Retries"
+    id: prime_max_retries
+    icon: mdi:counter
+    min_value: 1
+    max_value: 12
+    step: 1
+    initial_value: 6
+    optimistic: true
+    restore_value: true
+    mode: box
+
+  - platform: template
+    name: "Prime Min Temp Increase"
+    id: prime_min_temp_increase
+    icon: mdi:thermometer-plus
+    device_class: temperature
+    unit_of_measurement: "°F"
+    min_value: 0.2
+    max_value: 5.0
+    step: 0.1
+    initial_value: 0.9
+    optimistic: true
+    restore_value: true
+    mode: box
+
+
 switch:
+  - platform: gpio
+    pin: GPIO6
+    id: w5500_reset_pin
+    internal: true
+    restore_mode: ALWAYS_ON
+  
   - platform: template
     name: "Verbose Debug Logging"
     id: verbose_logging_switch
     optimistic: true
-    restore_mode: ALWAYS_ON
-    
+    restore_mode: ALWAYS_OFF    
     turn_on_action:
       - lambda: |-
           // Simply pass the log level directly without a component tag string
@@ -966,7 +1305,22 @@ switch:
     restore_mode: RESTORE_DEFAULT_OFF
     optimistic: true
 
-
+  # Prime Heater sequence switch
+  - platform: template
+    id: prime_heater
+    name: "Prime Heater"
+    icon: mdi:fuel
+    restore_mode: ALWAYS_OFF
+    optimistic: true
+    turn_on_action:
+      - script.execute: start_prime_heater
+    turn_off_action:
+      - if:
+          condition:
+            lambda: 'return id(priming_active);'
+          then:
+            - script.execute: abort_prime_heater
+    
 fan:
   - platform: speed
     name: "Blower"
@@ -1377,11 +1731,27 @@ climate:
       - script.execute: floor_heat_temperature_limit_control
         
 script:
+  - id: reset_w5500_ethernet
+    mode: single
+    then:
+      - lambda: |-
+          id(rtc_w5500_reset_count)++;
+          auto t = id(sntp_time).now();
+          if (t.is_valid()) {
+            id(rtc_last_w5500_reset_epoch) = (int)t.timestamp;
+          }
+          ESP_LOGW("network_failover", "Pulsing W5500 hardware reset pin (GPIO6) #%d to recover Ethernet...", id(rtc_w5500_reset_count));
+          id(w5500_reset_pin).turn_off();
+      - delay: 50ms
+      - lambda: |-
+          id(w5500_reset_pin).turn_on();
+  
   - id: deferred_sensor_update
     mode: restart # If a new mode change arrives, reset the timer
     then:
       - delay: 50ms
       - component.update: selected_cabin_temp
+        
   ##########################################################
   # Diesel Burner control — sends custom Modbus frame
   ##########################################################
@@ -1608,7 +1978,7 @@ script:
   # Floor Pump control — sends custom Modbus frame
   ##########################################################
   # # 1. Launcher Script: Initializes the pass parameters
-  # - id: start_exhaustive_scan
+  # - id: start_exhaustive_scan   # modbus scan for troubleshooting
   #   mode: restart
   #   then:
   #     - lambda: |-
@@ -1910,6 +2280,10 @@ script:
       - logger.log:
           format: "Called update_water_heater_status"
       - lambda: |-
+          if (id(priming_active)) {
+            ESP_LOGD("prime", "Ignoring update_water_heater_status while priming_active");
+            return;
+          }
           if (id(water_heater).state) // Only when water heater on
           { 
             // If water heater on time has not timed out
@@ -1951,6 +2325,10 @@ script:
       - logger.log:
           format: "Called update_diesel_burner_slow_pwm"
       - lambda: |-
+          if (id(priming_active)) {
+            ESP_LOGD("prime", "Ignoring update_diesel_burner_slow_pwm while priming_active");
+            return;
+          }
           if (id(this_thermostat).action == CLIMATE_ACTION_HEATING) //Only when heating
           { 
             //If actual temperature lower than 1/2 supplemental heating diff
@@ -1979,7 +2357,6 @@ script:
             }
           }
           ESP_LOGD("custom", "Exited update_diesel_burner_slow_pwm, diesel_burner_time_on_full %.1f, diesel_burner_slow_pwm_val %.1f", (float)id(diesel_burner_time_on_full), (float)id(diesel_burner_slow_pwm_val));
-
 
   - id: floor_heat_temperature_limit_control
     then: 
@@ -2010,7 +2387,6 @@ script:
           ESP_LOGD("custom", "Exited floor_heat_temperature_limit_control, floor_pump %.1f, floor_temp_value %.1f",
                    id(floor_pump).state ? 1.0f : 0.0f,
                    (float)id(floor_temp_value));
-
 
   # Update Fan Speed, temp diffs in deg C, 0.5556 deg C = 1 deg F!!! Were 0.5, 1.0, 2.5, med blower speed was 50
   # Changed to work both for cooling and heating 2nd stage (supplemental)
@@ -2305,8 +2681,196 @@ script:
                 brightness: 20%
                 effect: "Pulse"
 
-# ===== FIX (Watchdog): periodic check ensures compressor can't stay on with blower off =====
+  ##########################################################
+  # Prime Heater Sequence Scripts
+  ##########################################################
+  - id: start_prime_heater
+    mode: single
+    then:
+      - lambda: |-
+          if (id(priming_active)) return;
+          id(priming_active) = true;
+          id(prime_success_flag) = false;
+          id(prime_saved_hvac_mode) = (int)id(this_thermostat).mode;
+          id(prime_saved_slow_pwm) = id(slow_pwm_enabled).state;
+          id(prime_status_str) = "Priming in Progress";
+          id(heater_prime_status).publish_state(id(prime_status_str));
+          ESP_LOGI("prime", "Starting Prime Heater sequence. Saved HVAC mode: %d, slow_pwm: %d",
+                   id(prime_saved_hvac_mode), id(prime_saved_slow_pwm));
+
+      # Turn off water heater, slow PWM, and set thermostat to OFF
+      - switch.turn_off: water_heater
+      - switch.turn_off: slow_pwm_enabled
+      - lambda: |-
+          id(diesel_burner_slow_pwm_val) = 0.0;
+          id(diesel_burner_slow_pwm).set_level(0.0);
+          auto call = id(this_thermostat).make_call();
+          call.set_mode(CLIMATE_MODE_OFF);
+          call.perform();
+
+      # Ensure short 6' bypass loop is active (floor_pump OFF, heat_coil_bypass ON) and burner is OFF
+      - switch.turn_off: floor_pump
+      - switch.turn_on: heat_coil_bypass
+      - switch.turn_off: diesel_burner
+
+      # Initial purge wait (allows active heat cycle cooldown + burner purge)
+      - delay: !lambda 'return (uint32_t)(id(prime_initial_purge_time).state * 1000.0f);'
+
+      # Capture baseline boiler supply temp (°C) right before first ignition cycle
+      - lambda: |-
+          id(prime_baseline_temp_c) = id(boiler_supply_temp_value);
+          ESP_LOGI("prime", "Initial purge complete. Baseline boiler temp: %.2f C", id(prime_baseline_temp_c));
+
+      # Retry loop up to prime_max_retries
+      - repeat:
+          count: !lambda 'return (uint32_t)id(prime_max_retries).state;'
+          then:
+            - if:
+                condition:
+                  lambda: 'return !id(prime_success_flag) && id(priming_active);'
+                then:
+                  - lambda: |-
+                      // Update baseline downward if coolant cooled further during purge
+                      if (id(boiler_supply_temp_value) < id(prime_baseline_temp_c)) {
+                        id(prime_baseline_temp_c) = id(boiler_supply_temp_value);
+                      }
+                      ESP_LOGI("prime", "Starting prime burn cycle. Baseline: %.2f C", id(prime_baseline_temp_c));
+
+                  # Re-assert loop valves and turn ON diesel burner
+                  - switch.turn_off: floor_pump
+                  - switch.turn_on: heat_coil_bypass
+                  - switch.turn_on: diesel_burner
+
+                  # Monitor continuously (1s ticks) during Burner ON window
+                  - repeat:
+                      count: !lambda 'return (uint32_t)id(prime_burner_on_time).state;'
+                      then:
+                        - if:
+                            condition:
+                              lambda: 'return !id(prime_success_flag) && id(priming_active);'
+                            then:
+                              - delay: 1s
+                              - lambda: |-
+                                  float delta_c = id(prime_min_temp_increase).state * (5.0f / 9.0f);
+                                  if ((id(boiler_supply_temp_value) - id(prime_baseline_temp_c)) >= delta_c) {
+                                    ESP_LOGI("prime", "Success detected during burn! Temp: %.2f C (Baseline: %.2f C)",
+                                             id(boiler_supply_temp_value), id(prime_baseline_temp_c));
+                                    id(prime_success_flag) = true;
+                                  }
+
+                  # Turn diesel burner OFF for post-cycle purge
+                  - switch.turn_off: diesel_burner
+
+                  # Monitor continuously (1s ticks) during Post-Cycle Purge window
+                  - repeat:
+                      count: !lambda 'return (uint32_t)id(prime_post_purge_time).state;'
+                      then:
+                        - if:
+                            condition:
+                              lambda: 'return !id(prime_success_flag) && id(priming_active);'
+                            then:
+                              - delay: 1s
+                              - lambda: |-
+                                  float delta_c = id(prime_min_temp_increase).state * (5.0f / 9.0f);
+                                  if ((id(boiler_supply_temp_value) - id(prime_baseline_temp_c)) >= delta_c) {
+                                    ESP_LOGI("prime", "Success detected during purge! Temp: %.2f C (Baseline: %.2f C)",
+                                             id(boiler_supply_temp_value), id(prime_baseline_temp_c));
+                                    id(prime_success_flag) = true;
+                                  }
+
+      # Finish sequence if not already aborted manually
+      - if:
+          condition:
+            lambda: 'return id(priming_active);'
+          then:
+            - switch.turn_off: diesel_burner
+            - lambda: |-
+                if (id(prime_success_flag)) {
+                  id(prime_status_str) = "Priming Successful";
+                } else {
+                  id(prime_status_str) = "Priming Failed";
+                }
+                id(heater_prime_status).publish_state(id(prime_status_str));
+                id(priming_active) = false;
+                id(prime_heater).publish_state(false);
+            - script.execute: restore_after_prime
+
+  - id: abort_prime_heater
+    mode: single
+    then:
+      - logger.log: "Prime Heater manually aborted!"
+      - script.stop: start_prime_heater
+      - switch.turn_off: diesel_burner
+      - lambda: |-
+          id(priming_active) = false;
+          id(prime_success_flag) = false;
+          id(prime_status_str) = "Idle";
+          id(heater_prime_status).publish_state(id(prime_status_str));
+      - script.execute: restore_after_prime
+
+  - id: restore_after_prime
+    mode: single
+    then:
+      - lambda: |-
+          ESP_LOGI("prime", "Restoring slow_pwm (%d) and HVAC mode (%d)",
+                   id(prime_saved_slow_pwm), id(prime_saved_hvac_mode));
+          if (id(prime_saved_slow_pwm)) {
+            id(slow_pwm_enabled).turn_on();
+          } else {
+            id(slow_pwm_enabled).turn_off();
+          }
+          auto call = id(this_thermostat).make_call();
+          call.set_mode((climate::ClimateMode)id(prime_saved_hvac_mode));
+          call.perform();
+
 interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          // 1. ETHERNET LINK & WI-FI FAILOVER SUPERVISOR
+          bool eth_now = id(eth_w5500).is_connected();
+          if (id(rtc_prev_eth_up) && !eth_now) {
+            id(rtc_eth_link_drops)++;
+          }
+          id(rtc_prev_eth_up) = eth_now;
+
+          if (!eth_now) {
+            id(eth_down_timer)++;
+            if (id(eth_down_timer) == 10 || id(eth_down_timer) == 20 || (id(eth_down_timer) > 30 && id(eth_down_timer) % 60 == 0)) {
+              id(reset_w5500_ethernet).execute();
+            }
+          #if ETH_STRICT_FAILOVER
+            if (id(eth_down_timer) == 30) {
+              id(rtc_wifi_failovers)++;
+              ESP_LOGW("network_failover", "Ethernet still down at 30s! Enabling backup Wi-Fi...");
+              id(wifi_backup).enable();
+            }
+          #endif
+          } else {
+          #if ETH_STRICT_FAILOVER
+            if (id(eth_down_timer) >= 30) {
+              ESP_LOGW("network_failover", "Ethernet link restored! Disabling backup Wi-Fi...");
+              id(wifi_backup).disable();
+            }
+          #endif
+            id(eth_down_timer) = 0;
+          }
+
+          // 2. HA API CONNECTION TRACKER
+          bool ha_now = id(api_server).is_connected();
+          id(ha_connected) = ha_now;
+          if (id(rtc_prev_ha_up) && !ha_now) {
+            id(rtc_api_disconnects)++;
+          }
+          id(rtc_prev_ha_up) = ha_now;
+
+          if (!ha_now) {
+            id(api_down_timer)++;
+          } else {
+            id(api_down_timer) = 0;
+          }
+          
+# ===== FIX (Watchdog): periodic check ensures compressor can't stay on with blower off =====
   - interval: 5s
     then:
       - if:
@@ -2375,8 +2939,8 @@ interval:
           }
 
   # - interval: 60s
-  #   then:
-  #     - script.execute: start_exhaustive_scan
+  ##   then:
+  ##     - script.execute: start_exhaustive_scan  # modbus scan for troubleshooting
 #      - switch.turn_on: one_wire_sw
 #      - delay: 2s
 #      - component.update: floor_temp
