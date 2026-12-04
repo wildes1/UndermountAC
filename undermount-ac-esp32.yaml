@@ -200,7 +200,7 @@ ethernet:
   miso_pin: GPIO17
   cs_pin: GPIO4
   interrupt_pin: GPIO5
-  # reset_pin: GPIO6  # Controlled via w5500_reset_pin switch for hardware recovery pulses
+  reset_pin: GPIO6
   clock_speed: 8MHz
 
 wifi:
@@ -1138,12 +1138,6 @@ number:
 
 
 switch:
-  - platform: gpio
-    pin: GPIO6
-    id: w5500_reset_pin
-    internal: true
-    restore_mode: ALWAYS_ON
-  
   - platform: template
     name: "Verbose Debug Logging"
     id: verbose_logging_switch
@@ -1731,21 +1725,6 @@ climate:
       - script.execute: floor_heat_temperature_limit_control
         
 script:
-  - id: reset_w5500_ethernet
-    mode: single
-    then:
-      - lambda: |-
-          id(rtc_w5500_reset_count)++;
-          auto t = id(sntp_time).now();
-          if (t.is_valid()) {
-            id(rtc_last_w5500_reset_epoch) = (int)t.timestamp;
-          }
-          ESP_LOGW("network_failover", "Pulsing W5500 hardware reset pin (GPIO6) #%d to recover Ethernet...", id(rtc_w5500_reset_count));
-          id(w5500_reset_pin).turn_off();
-      - delay: 50ms
-      - lambda: |-
-          id(w5500_reset_pin).turn_on();
-  
   - id: deferred_sensor_update
     mode: restart # If a new mode change arrives, reset the timer
     then:
@@ -2836,13 +2815,10 @@ interval:
 
           if (!eth_now) {
             id(eth_down_timer)++;
-            if (id(eth_down_timer) == 10 || id(eth_down_timer) == 20 || (id(eth_down_timer) > 30 && id(eth_down_timer) % 60 == 0)) {
-              id(reset_w5500_ethernet).execute();
-            }
           #if ETH_STRICT_FAILOVER
             if (id(eth_down_timer) == 30) {
               id(rtc_wifi_failovers)++;
-              ESP_LOGW("network_failover", "Ethernet still down at 30s! Enabling backup Wi-Fi...");
+              ESP_LOGW("network_failover", "Ethernet down for 30s! Enabling backup Wi-Fi...");
               id(wifi_backup).enable();
             }
           #endif
