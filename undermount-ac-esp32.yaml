@@ -2806,7 +2806,6 @@ interval:
   - interval: 1s
     then:
       - lambda: |-
-          // 1. ETHERNET LINK & WI-FI FAILOVER SUPERVISOR
           bool eth_now = id(eth_w5500).is_connected();
           if (id(rtc_prev_eth_up) && !eth_now) {
             id(rtc_eth_link_drops)++;
@@ -2815,20 +2814,22 @@ interval:
 
           if (!eth_now) {
             id(eth_down_timer)++;
-          #if ETH_STRICT_FAILOVER
-            if (id(eth_down_timer) == 30) {
-              id(rtc_wifi_failovers)++;
-              ESP_LOGW("network_failover", "Ethernet down for 30s! Enabling backup Wi-Fi...");
+            // Enable Backup Wi-Fi at 30s (or re-enable 10s after a 120s Ethernet probe window)
+            if (id(eth_down_timer) == 30 || (id(eth_down_timer) > 30 && id(eth_down_timer) % 120 == 10)) {
+              if (id(eth_down_timer) == 30) id(rtc_wifi_failovers)++;
+              ESP_LOGW("network_failover", "Ethernet down (%ds) -> Enabling backup Wi-Fi on .121...", id(eth_down_timer));
               id(wifi_backup).enable();
             }
-          #endif
-          } else {
-          #if ETH_STRICT_FAILOVER
-            if (id(eth_down_timer) >= 30) {
-              ESP_LOGW("network_failover", "Ethernet link restored! Disabling backup Wi-Fi...");
+            // Every 120s during extended Wi-Fi failover, pause Wi-Fi for 10s so eth_w5500 can reclaim .121 if cable/link returned
+            if (id(eth_down_timer) >= 120 && id(eth_down_timer) % 120 == 0) {
+              ESP_LOGW("network_failover", "Probing Ethernet recovery -> temporarily releasing .121 from Wi-Fi for 10s...");
               id(wifi_backup).disable();
             }
-          #endif
+          } else {
+            if (id(eth_down_timer) > 0) {
+              ESP_LOGW("network_failover", "Ethernet (W5500) active on .121! Ensuring backup Wi-Fi is disabled...");
+              id(wifi_backup).disable();
+            }
             id(eth_down_timer) = 0;
           }
 
@@ -2845,7 +2846,7 @@ interval:
           } else {
             id(api_down_timer) = 0;
           }
-          
+         
 # ===== FIX (Watchdog): periodic check ensures compressor can't stay on with blower off =====
   - interval: 5s
     then:
