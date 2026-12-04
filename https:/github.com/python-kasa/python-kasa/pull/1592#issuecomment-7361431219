@@ -1,0 +1,9 @@
+# Clone the repository if not already done
+git clone https://github.com/python-kasa/python-kasa.git
+
+# Checkout the branch with the PR changes
+cd python-kasa
+git checkout ZeliardM/branch-name
+
+# Review the changes in the PR
+git diff origin/main...ZeliardM/branch-name
